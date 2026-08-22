@@ -1,0 +1,2 @@
+name: MIDI 音乐共创
+description: 编码 Agent 加上 MIDI 协作工作台：AI 起草/编辑/检查/对比/播放/渲染 MIDI，与人审听反馈的循环共创。挂载 midi-studio 插件，提供 midi_create / midi_inspect / midi_edit / midi_compare / midi_play / midi_render 六个工具。
