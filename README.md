@@ -29,8 +29,13 @@ midi-studio/
 ├── src/                # TypeScript 源码（无运行时依赖）
 │   ├── index.ts        # DSH Host 插件：name / inject / apply + 6 个工具 + prompt 指引
 │   ├── midi.ts         # SMF 编解码 + 音符模型 + 编辑算子
-│   ├── synth.ts        # 内置软合成器：MIDI→PCM、WAV 编码、播放后端探测与流式播放
-│   └── self-test.ts    # 自测源码（构建后为 lib/self-test.js）
+│   └── synth.ts        # 内置软合成器：MIDI→PCM、WAV 编码、播放后端探测与流式播放
+├── test/               # vitest 测试套件（覆盖率门槛见 vitest.config.ts）
+│   ├── midi.test.ts    # SMF 往返 / 解码细节 / 防御 / 编辑算子 / merge_file / compareMidi
+│   ├── synth.test.ts   # WAV 渲染 / 变速 / 复音上限 / 采样率 / 播放探测
+│   ├── plugin.test.ts  # 插件面 + 完整人机协作闭环（create→inspect→compare→merge→render→play）
+│   └── regression.test.ts  # 回归锚点：评审期发现并修复的 6 个缺陷
+├── vitest.config.ts    # node 环境 + v8 覆盖率阈值
 ├── lib/                # 构建产物（tsc 输出，**已提交**——git 安装无需构建授权）
 ├── example-preset/     # 手动挂载的完整 preset（复制到 ~/.dsh/.agent-presets/<名>/ 即可）
 └── README.md
@@ -118,17 +123,22 @@ dsh plugin --profile demo remove dsh-midi-studio
 （standard 组合 + midi-studio 一行）。把它连同 `midi-studio/` 目录一起复制到
 `~/.dsh/.agent-presets/<新名字>/`，新 preset 即可在 GUI 里选用。
 
-## 构建与自测
+## 构建与测试
 
 ```bash
-pnpm install          # 仅 devDependencies：typescript + @types/node（无运行时依赖）
-pnpm build            # tsc src/ → lib/（index.js + midi.js + synth.js + self-test.js + .d.ts）
-pnpm test             # node lib/self-test.js —— 行为等价性自测（无宿主依赖）
+pnpm install          # devDependencies：typescript + @types/node + vitest（无运行时依赖）
+pnpm build            # tsc src/ → lib/（index.js + midi.js + synth.js + .d.ts）
+pnpm test             # vitest run —— 直接跑 src 的 TS，无需先构建
+pnpm test:watch       # vitest 监听模式（开发时用）
+pnpm test:coverage    # vitest run --coverage —— v8 覆盖率门槛（低于 80% lines 会红）
 ```
 
-`src/self-test.ts` 是原 `self-test.js` 的 TypeScript 移植，断言不变（SMF 往返、
-编辑算子、merge_file、WAV 渲染、宿主探测、midi_compare、插件面与人机协作闭环、
-回归锚点）。
+测试套件为 **vitest**（node 环境，工作站 `<60ms`、常规 <1s）：`test/midi.test.ts`（SMF
+往返、解码细节、异常输入、编辑算子、merge_file、compareMidi）、`test/synth.test.ts`（WAV
+渲染、变速、复音上限、采样率、播放探测）、`test/plugin.test.ts`（插件面 + 完整人机协作
+闭环 + 路径逃逸等安全探测）、`test/regression.test.ts`（评审期修复的 6 个回归锚点）。
+断言与原先的 `self-test.ts`（已移除，git 历史可查）一一对应，全部迁移到
+describe/it/expect；覆盖率门槛设在实测值之下并随套件增长而上调。
 
 ## 人机协作工作流（写入 prompt 的指引）
 

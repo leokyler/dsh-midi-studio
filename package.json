@@ -20,7 +20,9 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node lib/self-test.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
     "clean": "rm -rf lib"
   },
   "keywords": [
@@ -36,7 +38,9 @@
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "typescript": "^5.9.0"
+    "@vitest/coverage-v8": "^4.1.11",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.11"
   },
   "dsh": {
     "bundle": {
