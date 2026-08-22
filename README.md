@@ -1,8 +1,12 @@
 # midi-studio — 人机协作的 MIDI 创作插件
 
-给任意 dsh preset 增加完整的 MIDI 创作工作台：**创建 / 编辑 / 检查 / 对比 / 播放 / 渲染**
+给任意 dsh profile/preset 增加完整的 MIDI 创作工作台：**创建 / 编辑 / 检查 / 对比 / 播放 / 渲染**
 六个模型工具。Agent 可与人类协作谱曲——AI 起草、人审听、按反馈迭代编辑、`midi_compare`
-看清人的改动、导出 WAV，全程不依赖任何外部 npm 包（纯 JS 实现 SMF 编解码 + 内置软合成器）。
+看清人的改动、导出 WAV，全程不依赖任何外部 npm 运行时包（纯 TS 实现 SMF 编解码 + 内置软合成器）。
+
+这是一个 **DSH 组合包（bundle）**：`package.json` 声明 `dsh.bundle`，软件包携带一层
+`cordis.patch.yml`，用 `dsh plugin add` 装进任意 profile 后自动挂载插件行，符合
+[打包与安装插件](https://deepseek-harness.github.io/deepseek-harness/develop/basic/publish) 的约定。
 
 ## 它能做什么
 
@@ -19,25 +23,90 @@
 
 ```
 midi-studio/
-├── index.js          # DSH Host 插件（bare ESM，注册 6 个工具 + prompt 指引）
-├── lib/
-│   ├── midi.js       # SMF 编解码 + 音符模型 + 编辑算子（无依赖）
-│   └── synth.js      # 内置软合成器：MIDI→PCM、WAV 编码、播放后端探测与流式播放
-├── self-test.js      # 自测：`node self-test.js`（无宿主依赖，101 项断言）
-├── example-preset/   # 可直接挂载的完整 preset（复制到 ~/.dsh/.agent-presets/<名>/ 即可）
-└── README.md         # 本文件
+├── package.json        # bundle 清单：dsh.bundle.patch → ./cordis.patch.yml
+├── cordis.patch.yml    # 挂载本 bundle 时插入的插件层（id: midi-studio）
+├── tsconfig.json       # 构建配置（NodeNext ESM，严格模式）
+├── src/                # TypeScript 源码（无运行时依赖）
+│   ├── index.ts        # DSH Host 插件：name / inject / apply + 6 个工具 + prompt 指引
+│   ├── midi.ts         # SMF 编解码 + 音符模型 + 编辑算子
+│   ├── synth.ts        # 内置软合成器：MIDI→PCM、WAV 编码、播放后端探测与流式播放
+│   └── self-test.ts    # 自测源码（构建后为 lib/self-test.js）
+├── lib/                # 构建产物（tsc 输出，**已提交**——git 安装无需构建授权）
+├── example-preset/     # 手动挂载的完整 preset（复制到 ~/.dsh/.agent-presets/<名>/ 即可）
+└── README.md
 ```
 
-## 挂到任意 preset
+`lib/` 是 `tsc` 从 `src/` 生成的产物并被纳入版本管理：git 安装拿到的是**构建产物**，
+因此不需要 `prepare` 脚本，也不触发 pnpm ≥10 的 `allowBuilds` 构建授权。
 
-在目标 preset 目录下放一份 `midi-studio/`（含 `lib/` 子目录，相对导入随模块解析），
-在 `agent.cordis.yml` 末尾加一行：
+## 安装（bundle 形式，推荐）
+
+要求已安装 `dsh` CLI。任选一种来源：
+
+```sh
+# 1) 本地目录（本仓库 checkout）
+dsh plugin --profile demo add /path/to/midi-studio
+
+# 2) git 托管（需把 lib/ 一起提交；构建产物已入库，无需 allowBuilds）
+dsh plugin --profile demo add "github:you/midi-studio#<sha>"
+
+# 3) tarball（pnpm pack 产出，也不触发任何构建授权）
+dsh plugin --profile demo add ./dsh-midi-studio-0.2.0.tgz
+
+# 4) npm 发布后
+dsh plugin --profile demo add dsh-midi-studio
+```
+
+命令做了什么（与官方发布教程一致）：
+
+- 首次使用会初始化 profile（`@deepseek-ai/dsh-base` 作为第一个 bundle）；
+- pnpm 在 profile 目录装好依赖，`dsh` 因本包声明了 `dsh.bundle` 把它追加进
+  `dsh.profile.bundles`；
+- 生效配置按层组合：`@deepseek-ai/dsh-base` → 本 bundle 的 `cordis.patch.yml`
+  → profile 自己的 `cordis.patch.yml` → `$DSH_HOME/cordis.patch.yml` → 各 `--patch` overlay。
+
+验证层 + 启动：
+
+```sh
+dsh --profile demo --dump-config   # 应看到 "# == dsh-midi-studio" 层与 midi-studio 行
+dsh --profile demo
+```
+
+插件行（来自 `cordis.patch.yml`）：
+
+```yaml
+- insert:
+    - id: midi-studio
+      name: dsh-midi-studio
+      config:
+        root: !!js process.cwd()
+        playable: auto
+        sampleRate: 44100
+```
+
+> **文件写到哪里？** 工具默认把 `.mid` / `.wav` 写到 **当前调用会话的工作区**
+> （`agent.session.header.cwd`）——与 DSH 的 fs / lsp / bash 工具一致，保证各会话互不
+> 冲突，而不是写进宿主进程的启动目录。`config.root` 只是**显式兜底**：仅在调用没有
+> 会话工作区（例如独立脚本运行时）才生效。若想强制所有调用都落到某个固定目录，把
+> `root` 改成绝对路径即可。
+
+用户可以在自己 profile 的 `cordis.patch.yml` 里按 `id` 覆盖该行（patch 会替换整段
+`config`，覆盖时需重述要保留的每个键）。卸载：
+
+```sh
+dsh plugin --profile demo remove dsh-midi-studio
+```
+
+## 手动挂到任意 preset（另一种方式）
+
+不建 profile 也可以：把整个 plugin 目录放进 preset 目录，在 `agent.cordis.yml`
+末尾加一行（`name` 相对 preset 目录解析）：
 
 ```yaml
 - id: midi-studio
-  name: './midi-studio/index.js'
+  name: './midi-studio/lib/index.js'
   config:
-    root: !!js process.cwd()   # 文件默认写到这；缺省即进程 cwd
+    root: !!js process.cwd()   # 显式兜底目录；缺省时工具写入当前会话工作区
     playable: auto             # auto | true | false
     sampleRate: 44100
 ```
@@ -48,6 +117,18 @@ midi-studio/
 快速落地：`example-preset/` 里是现成的 `preset.yml` + `agent.cordis.yml`
 （standard 组合 + midi-studio 一行）。把它连同 `midi-studio/` 目录一起复制到
 `~/.dsh/.agent-presets/<新名字>/`，新 preset 即可在 GUI 里选用。
+
+## 构建与自测
+
+```bash
+pnpm install          # 仅 devDependencies：typescript + @types/node（无运行时依赖）
+pnpm build            # tsc src/ → lib/（index.js + midi.js + synth.js + self-test.js + .d.ts）
+pnpm test             # node lib/self-test.js —— 行为等价性自测（无宿主依赖）
+```
+
+`src/self-test.ts` 是原 `self-test.js` 的 TypeScript 移植，断言不变（SMF 往返、
+编辑算子、merge_file、WAV 渲染、宿主探测、midi_compare、插件面与人机协作闭环、
+回归锚点）。
 
 ## 人机协作工作流（写入 prompt 的指引）
 
@@ -105,8 +186,8 @@ MIDI 音符没有稳定 ID，`midi_compare` 用启发式对齐：
 - 环境**有设备 + 有播放器**：MIDI 用内置合成器渲染成 PCM，以 100ms 分块按音频时钟
   流式喂给播放器（`aplay`/`paplay`/`play`/`ffplay` 的 raw PCM 通道），实时出声；
   也顺带写一份 WAV。
-- 环境**无设备**（如本会话所在的无声卡容器）：如实报告 `no audio device`，并把
-  合成好的 WAV 写到磁盘供事后听。**绝不假装播了**。
+- 环境**无设备**（如无声卡容器）：如实报告 `no audio device`，并把合成好的 WAV 写到
+  磁盘供事后听。**绝不假装播了**。
 
 `midi_render` 则完全离线、确定性输出 WAV，任何环境可用。
 
@@ -116,26 +197,19 @@ MIDI 音符没有稳定 ID，`midi_compare` 用启发式对齐：
 长笛/lead/pad/打击乐…）映射一套「谐波串 + 衰减 + ADSR + 亮度」配方，按力度与通道
 声像合成。音质足够在创作回路里审听，不是成品级乐器。速度 44100Hz、16-bit 立体声。
 
-## 自测与验证
-
-```bash
-cd midi-studio
-node self-test.js     # 101 项断言：SMF 往返与解码细节（running status/sysex/SMPTE/VLQ）、
-                      # 畸形输入、编辑算子与边界、merge_file、WAV 渲染（含 tempo 变化）、
-                      # 宿主探测、midi_compare（含跨 division 归一化）、插件面与人机协作闭环、
-                      # 已修复缺陷的回归锚点（合成器音高与包络、同音重触发丢音符等）
-```
-
-插件模块面：`import('./midi-studio/index.js')` 应打印 `apply, inject, name`。
-
-## 已确认、实现时依赖的运行时契约
+## 运行时契约（TS 类型已内联在 src/index.ts）
 
 - 工具注册：`ctx.get('tools').register({ name, description, parameters, output: { schema, render }, execute })`
-  （对齐 dsh-tools 的 defineTool 形态；schema 用精简 JSON Schema 子集）。
+  （`parameters` 必须是**严格 JSON Schema**：对象根 `type: 'object'` + `properties` +
+  `required` 数组；参数名不得与 JSON Schema 关键字在同一节点级冲突。tools 注册表会将其
+  原样投射给模型提供方并接受严格校验——曾以 `required: true` 属性级写法 + 缺顶层
+  `type` 导致 400，已修正并经 2020-12 元校验器验证）。
 - 二进制落盘：宿主 `fs` 服务是文本向（无二进制写原语），插件直接用 `node:fs`
   读写 .mid/.wav（与 dsh-tool-bash 内部用 node:child_process 同理，属宿主插件自带能力）。
 - 播放后端：探测用 `execFileSync`（同步、不阻塞太久），流式播放用 `spawn` + stdin 分块。
 - prompt 段落：`systemPrompt.section({ name, order, text })`。
+- 插件模块导出 `{ name, inject, apply }` 命名形状（loader `unwrapExports` 兼容）；
+  加载器按 `main: lib/index.js` 解析。
 
 ## 已知限制 / 后续可做
 
@@ -147,3 +221,7 @@ node self-test.js     # 101 项断言：SMF 往返与解码细节（running stat
 - `midi_compare` 的对齐是启发式（按 pitch/channel/tick 匹配），对「同音反复且时值全变」
   的极端情况可能误判为 add+remove；id 性标注（如 Cubase/DAW 导出的 note-id）可作为后续增强。
 - Windows 尚无裸流播放映射（走 WAV 导出路径）。
+
+## License
+
+MIT

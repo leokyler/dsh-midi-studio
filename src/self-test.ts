@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * midi-studio self-test — run with `node self-test.js` from this folder.
+ * midi-studio self-test — run with `node lib/self-test.js` from this folder
+ * (source: `src/self-test.ts`, built by `pnpm build`).
  *
  * Verifies, without any dsh host:
  *   1. SMF round-trip    — buildMidi → parseMidi → notes match the model.
@@ -31,12 +32,13 @@
 
 import { rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { buildMidi, parseMidi, notesFromParsed, summarize, applyEdits, compareMidi, vlqEncode, vlqDecode } from './lib/midi.js'
-import { renderMidi, encodeWav, detectPlayback, renderMidiToWav } from './lib/synth.js'
+import { buildMidi, parseMidi, notesFromParsed, summarize, applyEdits, compareMidi, vlqEncode, vlqDecode } from './midi.js'
+import { renderMidi, detectPlayback, renderMidiToWav } from './synth.js'
+import type { ParsedMidi, EditOp } from './midi.js'
 
 let failures = 0
 
-function check(label, ok, detail = '') {
+function check(label: string, ok: boolean, detail = ''): void {
   if (ok) {
     console.log(`  ✓ ${label}`)
   } else {
@@ -46,11 +48,11 @@ function check(label, ok, detail = '') {
 }
 
 /** Assert that `fn` throws (optionally matching `wantMsg`). */
-function expectThrow(label, fn, wantMsg) {
-  let threw = null
+function expectThrow(label: string, fn: () => unknown, wantMsg?: string): void {
+  let threw: unknown = null
   try { fn() } catch (error) { threw = error }
-  const ok = threw !== null && (!wantMsg || String(threw.message).includes(wantMsg))
-  check(label, ok, threw ? `threw: ${threw.message}` : 'did not throw')
+  const ok = threw !== null && (!wantMsg || String((threw as Error).message).includes(wantMsg))
+  check(label, ok, threw ? `threw: ${(threw as Error).message}` : 'did not throw')
 }
 
 const tmp = join(process.cwd(), '.self-test-tmp')
@@ -81,9 +83,9 @@ console.log('1) SMF round-trip')
   check('track names + programs', parsed.tracks[0].name === 'melody' && parsed.tracks[1].name === 'bass'
     && parsed.tracks[0].program === 0 && parsed.tracks[1].program === 32)
   const first = notes.find((n) => n.pitch === 60)
-  check('first note is C4 @ 0, 0.5 beat', first && first.tick === 0 && first.duration === 240 && first.velocity === 110)
+  check('first note is C4 @ 0, 0.5 beat', first !== undefined && first.tick === 0 && first.duration === 240 && first.velocity === 110)
   const bass = notes.find((n) => n.pitch === 40)
-  check('overlapping bass note duration 2 beats', bass && bass.duration === 960)
+  check('overlapping bass note duration 2 beats', bass !== undefined && bass.duration === 960)
   const sum = summarize(parsed)
   check('summary duration 4 beats @ 100bpm ≈ 2.4s', Math.abs(sum.durationSeconds - 2.4) < 0.05,
     `got ${sum.durationSeconds}`)
@@ -102,14 +104,14 @@ console.log('2) format 0 with two channels')
     notes.some((n) => n.pitch === 60 && n.channel === 0) &&
     notes.some((n) => n.pitch === 38 && n.channel === 3))
   const programs = parsed.tracks[0].raw.filter((e) => e.type === 'program_change')
-  check('both program changes present', programs.length === 2 && programs[1].program === 32)
+  check('both program changes present', programs.length === 2 && (programs[1] as any).program === 32)
 }
 
 console.log('3) decode details: running status / sysex / SMPTE / VLQ')
 {
   // Hand-crafted (valid) track: program change; note-on; running-status
   // retrigger of the same pitch; sysex; note-off one quarter later; EOT.
-  const events = [
+  const events: number[][] = [
     [0x00, 0xc0, 0x05],                          // program change ch0 → program 5
     [0x00, 0x90, 0x3c, 0x50],                    // note on C4 vel 80
     [0x00, 0x3c, 0x40],                          // running status → note on C4 vel 64
@@ -235,7 +237,7 @@ console.log('6.5) edit edge cases')
   const moved = applyEdits(parseMidi(buf), [{ op: 'move', deltaTicks: -9999, where: { track: 0 } }])
   check('move clamps at tick 0', notesFromParsed(parseMidi(moved)).every((n) => n.tick === 0))
   expectThrow('transpose out of range throws', () => applyEdits(parseMidi(buf), [{ op: 'transpose', semitones: 100, where: { track: 0 } }]))
-  expectThrow('unknown op throws', () => applyEdits(parseMidi(buf), [{ op: 'frobnicate' }]))
+  expectThrow('unknown op throws', () => applyEdits(parseMidi(buf), [{ op: 'frobnicate' } as unknown as EditOp]))
   expectThrow('add_notes bad pitch throws', () => applyEdits(parseMidi(buf), [{ op: 'add_notes', track: 0, notes: [{ tick: 0, pitch: 200, duration: 1 }] }]))
   const filtered = applyEdits(parseMidi(buf), [{ op: 'remove_notes', where: { beatMin: 0, beatMax: 0 } }])
   check('where beatMin/beatMax filters (only beat-0 note removed)', notesFromParsed(parseMidi(filtered)).length === 2)
@@ -258,7 +260,7 @@ console.log('7) merge_file (human-AI track merge)')
       { beat: 0, pitch: 36, beats: 0.5 }, { beat: 0.5, pitch: 42, beats: 0.5 },
     ]},
   ])
-  const files = { 'drums.mid': parseMidi(drums) }
+  const files: Record<string, ParsedMidi> = { 'drums.mid': parseMidi(drums) }
 
   const mergedAll = applyEdits(parseMidi(draft), [
     { op: 'merge_file', file: 'drums.mid', appendAtEnd: true },
@@ -297,7 +299,7 @@ console.log('7) merge_file (human-AI track merge)')
     { op: 'merge_file', file: 'drums.mid', track: 0, offsetTicks: 100 },
   ], { files })
   const mn = notesFromParsed(parseMidi(mergedOffset)).find((n) => n.pitch === 36 && n.channel === 9)
-  check('merge_file offsetTicks honored (tick 100)', mn && mn.tick === 100, JSON.stringify(notesFromParsed(parseMidi(mergedOffset)).map((n) => [n.pitch, n.tick, n.channel])))
+  check('merge_file offsetTicks honored (tick 100)', mn !== undefined && mn.tick === 100, JSON.stringify(notesFromParsed(parseMidi(mergedOffset)).map((n) => [n.pitch, n.tick, n.channel])))
   expectThrow('merge_file bad track index throws', () => applyEdits(parseMidi(draft), [
     { op: 'merge_file', file: 'drums.mid', track: 99 },
   ], { files }))
@@ -312,7 +314,7 @@ console.log('8) synth render → WAV')
       { beat: 2, pitch: 67, beats: 1 },
     ]},
   ])
-  const { wav, sampleRate, durationSeconds } = renderMidiToWav(buf, { gain: 0.9 })
+  const { wav, durationSeconds } = renderMidiToWav(buf, { gain: 0.9 })
   check('WAV header', wav.toString('ascii', 0, 4) === 'RIFF' && wav.toString('ascii', 8, 12) === 'WAVE')
   check('stereo 16-bit PCM', wav.readUInt16LE(22) === 2 && wav.readUInt16LE(34) === 16)
   check('sample rate 44100', wav.readUInt32LE(24) === 44100)
@@ -330,7 +332,7 @@ console.log('8) synth render → WAV')
 console.log('8.5) rendering edge cases')
 {
   // tempo change mid-file: 1 beat @120bpm (0.5s) + 1 beat @60bpm (1.0s) = 1.5s
-  const bpmBytes = (us) => [(us >> 16) & 0xff, (us >> 8) & 0xff, us & 0xff]
+  const bpmBytes = (us: number) => [(us >> 16) & 0xff, (us >> 8) & 0xff, us & 0xff]
   const buf = Buffer.concat([
     Buffer.from('MThd\x00\x00\x00\x06\x00\x01\x00\x01\x01\xe0', 'binary'),
     (() => {
@@ -398,15 +400,15 @@ console.log('10) compareMidi (human-AI diff)')
     JSON.stringify(s))
   const move = diff.changes.suggestedMoves.shown[0]
   check('moved note D4 beat1→beat1.5',
-    move && move.note === 'D4' && move.from.beat === 1 && move.to.beat === 1.5,
+    move !== undefined && move.note === 'D4' && move.from.beat === 1 && move.to.beat === 1.5,
     JSON.stringify(move))
   const retune = diff.changes.suggestedRetunes.shown[0]
   check('retuned note G4→E-flat4 at beat 3',
-    retune && retune.from.note === 'G4' && retune.to.note === 'D#4' && retune.beat === 3,
+    retune !== undefined && retune.from.note === 'G4' && retune.to.note === 'D#4' && retune.beat === 3,
     JSON.stringify(retune))
   const mod = diff.changes.modified.shown[0]
   check('modified E4 velocity 90→110',
-    mod && mod.note === 'E4' && mod.velocity === 110 && mod.was.velocity === 90)
+    mod !== undefined && mod.note === 'E4' && mod.velocity === 110 && mod.was.velocity === 90)
   check('track program change detected (bass 32→33)',
     diff.tracks[1].programChanged === true && diff.tracks[1].programA === 32 && diff.tracks[1].programB === 33)
   check('identical files → zero diff',
@@ -463,24 +465,25 @@ console.log('10.5) compare edge cases')
 
 console.log('11) plugin surface + human-AI loop')
 {
-  const registered = []
-  const sections = []
+  const registered: any[] = []
+  const sections: any[] = []
   const fakeCtx = {
-    get: (k) => ({
-      tools: { register: (t) => registered.push(t) },
-      systemPrompt: { section: (s) => sections.push(s) },
-      fs: {},
-    }[k]),
+    get: (k: string): unknown => {
+      if (k === 'tools') return { register: (t: any) => registered.push(t) }
+      if (k === 'systemPrompt') return { section: (s: any) => sections.push(s) }
+      if (k === 'fs') return {}
+      return undefined
+    },
   }
   const plugin = await import('./index.js')
   check('exports name/inject/apply', plugin.name === 'midi-studio'
     && Array.isArray(plugin.inject) && typeof plugin.apply === 'function')
-  await plugin.apply(fakeCtx, { root: tmp })
+  await plugin.apply(fakeCtx as any, { root: tmp })
   const names = registered.map((t) => t.name).sort()
   check('six tools registered', JSON.stringify(names) === JSON.stringify(['midi_compare', 'midi_create', 'midi_edit', 'midi_inspect', 'midi_play', 'midi_render']),
     names.join(','))
   check('prompt section added', sections.length === 1 && sections[0].name === 'midi-studio:workflow')
-  const tool = (name) => registered.find((t) => t.name === name)
+  const tool = (name: string) => registered.find((t) => t.name === name)
 
   // sanity: execute create through the registered tool
   const result = await tool('midi_create').execute({
@@ -488,6 +491,28 @@ console.log('11) plugin surface + human-AI loop')
     tracks: [{ name: 'x', channel: 0, notes: [{ beat: 0, pitch: 60, beats: 1 }] }],
   })
   check('plugin create works', result.status === 'created' && existsSync(join(tmp, 'demo.mid')))
+
+  // session-workspace resolution: when no config.root is set, a tool call must
+  // resolve against the calling session's cwd (exec.agent.session.header.cwd),
+  // NOT the host process cwd — mirroring fs/lsp/bash tools.
+  {
+    const r2: any[] = []
+    await plugin.apply({ get: (k: string) => k === 'tools' ? { register: (t: any) => r2.push(t) } : undefined } as any, {})
+    const s2 = join(process.cwd(), '.self-test-session')
+    rmSync(s2, { recursive: true, force: true })
+    mkdirSync(s2, { recursive: true })
+    const sessTool = (name: string) => r2.find((t) => t.name === name)
+    const r = await sessTool('midi_create').execute(
+      { path: 'in-session.mid', tracks: [{ name: 'x', channel: 0, notes: [{ beat: 0, pitch: 60, beats: 1 }] }] },
+      { agent: { session: { header: { cwd: s2 } } } },
+    )
+    check('session cwd wins over process.cwd()', r.status === 'created'
+      && existsSync(join(s2, 'in-session.mid'))
+      && !existsSync(join(process.cwd(), 'in-session.mid')),
+      `path=${r.path}`)
+    rmSync(s2, { recursive: true, force: true })
+  }
+
   // compare through the registered tool (velocity change keeps the note matched)
   await tool('midi_edit').execute({
     path: 'demo.mid',
@@ -597,7 +622,7 @@ console.log('11) plugin surface + human-AI loop')
     JSON.stringify({ status: played.status, played: played.data?.played, probe: played.data?.probe }))
 
   // 8. negative / security probes through the tool surface
-  const probes = [
+  const probes: [string, () => Promise<any>, string | undefined][] = [
     ['inspect: missing file is a friendly error', () => tool('midi_inspect').execute({ path: 'nope.mid' }), 'not found'],
     ['inspect: .. escape blocked', () => tool('midi_inspect').execute({ path: '../../etc/passwd' }), 'escapes'],
     ['edit: outPath .. escape blocked', () => tool('midi_edit').execute({ path: 'draft.mid', outPath: '../evil.mid', edits: [] }), 'escapes'],
@@ -605,16 +630,16 @@ console.log('11) plugin surface + human-AI loop')
     ['render: non-wav outPath rejected', () => tool('midi_render').execute({ path: 'draft.mid', outPath: 'final.txt' }), 'must end in .wav'],
     ['create: sub/../.. path escape blocked', () => tool('midi_create').execute({ path: 'sub/../../x.mid', tracks: [{ notes: [{ beat: 0, pitch: 60, beats: 1 }] }] }), 'escapes'],
     ['render: absolute path inside root works', async () => {
-      const r = await tool('midi_render').execute({ path: join(tmp, 'draft.mid'), outPath: join(tmp, 'abs.wav') })
+      await tool('midi_render').execute({ path: join(tmp, 'draft.mid'), outPath: join(tmp, 'abs.wav') })
       return existsSync(join(tmp, 'abs.wav'))
-    }],
+    }, undefined],
   ]
   for (const [label, fn, want] of probes) {
     try {
       const res = await fn()
       check(label, want ? !res : res === true)
     } catch (error) {
-      const msg = String(error.message)
+      const msg = String((error as Error).message)
       check(label, want ? msg.includes(want) : false, `threw: ${msg}`)
     }
   }
@@ -632,7 +657,7 @@ console.log('12) regression anchors (defects found in review and fixed)')
     ])
     const audio = renderMidi(parseMidi(buf), { sampleRate: 44100, gain: 0.9 })
     const sr = audio.sampleRate
-    const bins = []
+    const bins: [number, number][] = []
     for (let f = 100; f <= 12000; f += 10) {
       let re = 0, im = 0
       const w = 2 * Math.PI * f / sr
@@ -733,10 +758,10 @@ process.exit(failures === 0 ? 0 : 1)
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-function tempoOf(parsed) {
+function tempoOf(parsed: ParsedMidi): number | null {
   for (const track of parsed.tracks) {
     for (const ev of track.raw) {
-      if (ev.type === 'meta' && ev.metaType === 0x51) return ev.bpm
+      if (ev.type === 'meta' && ev.metaType === 0x51) return ev.bpm as number | null
     }
   }
   return null

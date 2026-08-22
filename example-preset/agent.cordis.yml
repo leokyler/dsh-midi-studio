@@ -1,8 +1,16 @@
 # The `midi-studio` agent preset: the full coding agent plus the midi-studio
 # plugin. Copied from `standard`; the ONLY addition is the `midi-studio` row
 # near the bottom, which mounts the local plugin shipped in
-# ./midi-studio/index.js and gives the agent the midi_create / midi_inspect /
-# midi_edit / midi_play / midi_render tools for human-AI music coproduction.
+# ./midi-studio/lib/index.js and gives the agent the midi_create /
+# midi_inspect / midi_edit / midi_play / midi_render tools for human-AI music
+# coproduction.
+#
+# The preferred way to install the plugin is the bundle form instead — see the
+# repo README: `dsh plugin --profile <name> add <path-or-git-url>` applies the
+# package's cordis.patch.yml as its own layer (id: midi-studio). This preset
+# is the manual, copy-and-mount alternative: put this directory beside the
+# plugin checkout (so ./midi-studio/lib/index.js resolves) under
+# ~/.dsh/.agent-presets/<name>/.
 #
 # Everything else is identical to `standard`: shell, filesystem, background
 # jobs, the native skill loader, goals, plan mode, compaction, delegation,
@@ -191,14 +199,15 @@
 # The plugin publishes NO service and only registers tools + a prompt section
 # into the calling scope's layers, so it needs no isolate realm. The relative
 # `name` resolves against this preset's own directory (the composition's
-# baseUrl); its `./lib/` siblings resolve relative to the module URL. Tools:
+# baseUrl); `lib/` is the built output (src/*.ts → tsc). Tools:
 # midi_create / midi_inspect / midi_edit (with merge_file multi-track merge) /
 # midi_compare / midi_play / midi_render. Config:
-#   - root       where .mid/.wav files default (default: process.cwd()).
+#   - root       explicit fallback dir; unset → tools write to the calling
+#                session's workspace (agent.session.header.cwd).
 #   - playable   auto | true | false — force real-time playback on/off.
 #   - sampleRate synth render rate (default 44100).
 - id: midi-studio
-  name: './midi-studio/index.js'
+  name: './midi-studio/lib/index.js'
   config:
     root: !!js process.cwd()
     playable: auto

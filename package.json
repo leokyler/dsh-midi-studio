@@ -1,0 +1,46 @@
+{
+  "name": "dsh-midi-studio",
+  "version": "0.2.0",
+  "description": "Human-AI MIDI coproduction plugin for DeepSeek Harness: create / edit / inspect / compare / play / render MIDI files via six model tools.",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "example-preset"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node lib/self-test.js",
+    "clean": "rm -rf lib"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "midi",
+    "music",
+    "smf"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

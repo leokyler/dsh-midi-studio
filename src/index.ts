@@ -27,6 +27,18 @@
  *   - playable    default auto — force real-time playback on/off.
  *   - sampleRate  default 44100 — synth render rate.
  *
+ * Runtime contract notes:
+ *   - `tools.register` and `systemPrompt.section` are declared structurally
+ *     below (the plugin stays dependency-free at runtime — no `@deepseek-ai/*`
+ *     imports); the loader (`cordis-plugin-loader` `unwrapExports`) accepts
+ *     this module's named `name` / `inject` / `apply` exports.
+ *   - Tool `parameters` must be strict JSON Schema: an object root with
+ *     `type: 'object'`, a `properties` map, and `required` as an ARRAY. The
+ *     tools registry projects them to model providers verbatim, and providers
+ *     validate them — parameter names must not collide with JSON-Schema
+ *     keywords at the same node level (e.g. a parameter literally named
+ *     `format`), and per-property `required: true` is not accepted.
+ *
  * @module midi-studio
  */
 
@@ -39,7 +51,7 @@ import {
   applyEdits,
   compareMidi,
   notesFromParsed,
-} from './lib/midi.js'
+} from './midi.js'
 import {
   renderMidi,
   encodeWav,
@@ -47,17 +59,167 @@ import {
   streamPlayback,
   playFile,
   DEFAULT_SAMPLE_RATE,
-} from './lib/synth.js'
+} from './synth.js'
+import type {
+  BuildMidiMeta,
+  CompareResult,
+  EditOp,
+  MidiSummary,
+  ParsedMidi,
+  TrackInput,
+} from './midi.js'
+import type { ProbeResult, PlaybackHandle, RenderResult } from './synth.js'
 
-const name = 'midi-studio'
+export const name = 'midi-studio'
+
+export const inject = ['tools', 'fs', 'systemPrompt']
+
+// ── service / tool shapes (structural, dependency-free) ─────────────────────
+
+/**
+ * A strict JSON-Schema node for tool `parameters`: object roots declare
+ * `type: 'object'` + a `required` ARRAY (JSON-Schema keyword placement, the
+ * form the tools registry projects to model providers verbatim).
+ */
+export interface PropertySpec {
+  type?: 'string' | 'integer' | 'number' | 'boolean' | 'object' | 'array' | 'null'
+  description?: string
+  enum?: readonly (string | number)[]
+  properties?: Record<string, PropertySpec>
+  items?: PropertySpec
+  additionalProperties?: boolean
+  /** JSON-Schema `required`: names of required properties (object nodes only). */
+  required?: string[]
+}
+
+/** Tool parameter schema: a strict JSON-Schema object root. */
+export type ParametersSpec = PropertySpec
+
+/** The output schema slot of a registered tool (`output.schema`). */
+export interface ToolOutputSchema {
+  type: 'object'
+  additionalProperties: boolean
+  required: string[]
+  properties: Record<string, { type: string }>
+}
+
+/** Canonical result every midi-studio tool returns to the model. */
+export interface ToolResult {
+  status: string
+  path?: string
+  message?: string
+  data?: Record<string, any>
+}
+
+/**
+ * The tool-execution context the registry passes as the second argument to
+ * `execute`. Only the agent's per-session workspace cwd is read; this mirrors
+ * how DSH's own fs/lsp/bash tools resolve paths (`exec.agent.session.header.cwd`).
+ */
+export interface ToolExec {
+  agent?: {
+    session?: {
+      header?: {
+        cwd?: string
+      }
+    }
+  }
+}
+
+/** The tool-shape subset this plugin registers into the `tools` registry. */
+export interface ToolDef<A = Record<string, unknown>> {
+  name: string
+  description: string
+  parameters: ParametersSpec
+  output: { schema: ToolOutputSchema; render(args: unknown, value: unknown): { type: 'text'; text: string }[] }
+  execute(args: A, exec?: ToolExec): Promise<ToolResult>
+}
+
+/** The `tools` service surface this plugin consumes. */
+export interface ToolsLike {
+  register(definition: ToolDef<any>): void
+}
+
+/** The `systemPrompt` service surface this plugin consumes. */
+export interface SystemPromptLike {
+  section(section: { name: string; order: number; text: string }): unknown
+}
+
+/**
+ * The loader-injected Cordis context this plugin reads. Only `tools`, `fs`,
+ * and `systemPrompt` are consumed; everything else stays untyped.
+ */
+export interface PluginCtx {
+  get(name: 'tools'): ToolsLike | undefined
+  get(name: 'systemPrompt'): SystemPromptLike | undefined
+  get(name: string): unknown
+}
+
+/** Plugin config; every field is optional. */
+export interface MidiStudioConfig {
+  /**
+   * Explicit fallback root for files created by the tools. When unset (or when
+   * the executing session exposes a workspace cwd), each tool call resolves
+   * paths against the calling session's workspace instead — the DSH convention.
+   */
+  root?: string
+  /** 'auto' probes the host; true forces real-time playback attempt; false always renders a WAV. */
+  playable?: boolean | 'auto'
+  /** Synth render sample rate (default 44100). */
+  sampleRate?: number
+}
+
+// tool argument shapes (mirror the `parameters` schemas below)
+
+export interface CreateArgs {
+  path: string
+  tracks: TrackInput[]
+  format?: number
+  division?: number
+  tempoBpm?: number
+  timeSignature?: number[]
+}
+
+export interface InspectArgs {
+  path: string
+  maxNotesPerTrack?: number
+  full?: boolean
+}
+
+export interface EditArgs {
+  path: string
+  outPath?: string
+  edits: EditOp[]
+}
+
+export interface PlayArgs {
+  path: string
+  exportWav?: string
+  stopAfter?: number
+  gain?: number
+  sampleRate?: number
+}
+
+export interface RenderArgs {
+  path: string
+  outPath: string
+  sampleRate?: number
+  gain?: number
+}
+
+export interface CompareArgs {
+  pathA: string
+  pathB: string
+  maxChanges?: number
+}
 
 // ── tiny helpers ─────────────────────────────────────────────────────────────
 
-function renderResult(text) {
+function renderResult(text: string): { type: 'text'; text: string }[] {
   return [{ type: 'text', text }]
 }
 
-function out(value) {
+function out(value: unknown): { type: 'text'; text: string }[] {
   return renderResult(JSON.stringify(value, null, 2))
 }
 
@@ -65,7 +227,7 @@ function out(value) {
  * Resolve a tool-supplied path against the plugin root, enforcing that the
  * result stays inside the root (no `..` escapes).
  */
-function resolveInRoot(root, p) {
+function resolveInRoot(root: string, p: unknown): string {
   if (typeof p !== 'string' || p.length === 0) throw new Error('path is required')
   const resolved = resolvePath(root, p)
   if (resolved !== root && !resolved.startsWith(root + pathSep)) {
@@ -74,41 +236,56 @@ function resolveInRoot(root, p) {
   return resolved
 }
 
+/**
+ * Pick the base directory for one tool call, in priority order:
+ *   1. the calling session's workspace cwd (`exec.agent.session.header.cwd`),
+ *   2. an explicit `config.root` override,
+ *   3. `process.cwd()` (standalone / non-session runs).
+ * This makes each call act on ITS session's workspace instead of a single
+ * process-wide directory, matching how DSH's fs/lsp/bash tools behave.
+ */
+function resolveToolRoot(exec: ToolExec | undefined, configRoot: string): string {
+  const cwd = exec?.agent?.session?.header?.cwd
+  if (typeof cwd === 'string' && cwd.trim()) return resolvePath(cwd)
+  return configRoot
+}
+
 /** Read a file, throw a friendly error if missing. */
-function readBytes(path) {
+function readBytes(path: string): Buffer {
   try {
     return readFileSync(path)
   } catch (error) {
-    throw new Error(`cannot read "${path}": ${error.code === 'ENOENT' ? 'not found' : error.message}`)
+    const err = error as NodeJS.ErrnoException
+    throw new Error(`cannot read "${path}": ${err.code === 'ENOENT' ? 'not found' : err.message}`)
   }
 }
 
 /** Write bytes, creating parent dirs. */
-function writeBytes(path, buffer) {
+function writeBytes(path: string, buffer: Uint8Array): void {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, buffer)
 }
 
 // ── the plugin ───────────────────────────────────────────────────────────────
 
-const inject = ['tools', 'fs', 'systemPrompt']
-
-async function apply(ctx, config = {}) {
+export async function apply(ctx: PluginCtx, config: MidiStudioConfig = {}): Promise<void> {
   const tools = ctx.get('tools')
   const systemPrompt = ctx.get('systemPrompt')
-  const root = typeof config.root === 'string' && config.root.trim()
+  // Explicit override when set; otherwise each tool call falls back to the
+  // calling session's workspace cwd (resolveToolRoot), then process.cwd().
+  const configuredRoot = typeof config.root === 'string' && config.root.trim()
     ? resolvePath(config.root)
     : process.cwd()
   // playable: 'auto' probes the host; true forces real-time playback attempt;
   // false always renders (WAV) without touching the audio device.
-  const playableMode = config.playable === true || config.playable === false
+  const playableMode: boolean | 'auto' = config.playable === true || config.playable === false
     ? config.playable
     : 'auto'
   const configSampleRate = config.sampleRate || DEFAULT_SAMPLE_RATE
 
   // ── shared tool output skeleton ────────────────────────────────────────────
 
-  const summarySchema = {
+  const summarySchema: ToolOutputSchema = {
     type: 'object',
     additionalProperties: false,
     required: ['status'],
@@ -122,7 +299,7 @@ async function apply(ctx, config = {}) {
 
   // ── midi_create ────────────────────────────────────────────────────────────
 
-  const midiCreateTool = {
+  const midiCreateTool: ToolDef<CreateArgs> = {
     name: 'midi_create',
     description:
       'Create a new Standard MIDI File (.mid) from a structured note model. ' +
@@ -131,44 +308,50 @@ async function apply(ctx, config = {}) {
       'and durations are in beats (e.g. 0.5 = eighth note at 4/4), which keeps ' +
       'the model free of tick math. Returns the written path + a summary.',
     parameters: {
-      path: { type: 'string', required: true, description: 'Output .mid path (relative to the plugin root).' },
-      tracks: {
-        type: 'array',
-        required: true,
-        description: 'Tracks to write; each is { name?, channel?, program?, notes: [...] }.',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            name: { type: 'string' },
-            channel: { type: 'integer' },
-            program: { type: 'integer', description: 'GM program: 0 piano, 40 violin, 32 bass, …' },
-            notes: {
-              type: 'array',
-              items: {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  beat: { type: 'number', description: 'Start position in beats (0 = first beat).' },
-                  tick: { type: 'integer', description: 'Alternative to beat: exact MIDI tick.' },
-                  pitch: { type: 'integer', required: true, description: 'MIDI note number (60 = C4).' },
-                  beats: { type: 'number', description: 'Duration in beats.' },
-                  duration: { type: 'integer', description: 'Alternative to beats: exact tick duration.' },
-                  velocity: { type: 'integer', description: 'Attack velocity; default 100.' },
-                  channel: { type: 'integer' },
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Output .mid path (relative to the plugin root).' },
+        tracks: {
+          type: 'array',
+          description: 'Tracks to write; each is { name?, channel?, program?, notes: [...] }.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['notes'],
+            properties: {
+              name: { type: 'string' },
+              channel: { type: 'integer' },
+              program: { type: 'integer', description: 'GM program: 0 piano, 40 violin, 32 bass, …' },
+              notes: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['pitch'],
+                  properties: {
+                    beat: { type: 'number', description: 'Start position in beats (0 = first beat).' },
+                    tick: { type: 'integer', description: 'Alternative to beat: exact MIDI tick.' },
+                    pitch: { type: 'integer', description: 'MIDI note number (60 = C4).' },
+                    beats: { type: 'number', description: 'Duration in beats.' },
+                    duration: { type: 'integer', description: 'Alternative to beats: exact tick duration.' },
+                    velocity: { type: 'integer', description: 'Attack velocity; default 100.' },
+                    channel: { type: 'integer' },
+                  },
                 },
               },
             },
           },
         },
+        format: { type: 'integer', enum: [0, 1], description: 'SMF format; default 1 (multi-track).' },
+        division: { type: 'integer', description: 'Ticks per quarter note; default 480.' },
+        tempoBpm: { type: 'number', description: 'Tempo in BPM; default 120.' },
+        timeSignature: { type: 'array', description: '[numerator, denominatorExponent]; default [4, 2] (4/4).' },
       },
-      format: { type: 'integer', enum: [0, 1], description: 'SMF format; default 1 (multi-track).' },
-      division: { type: 'integer', description: 'Ticks per quarter note; default 480.' },
-      tempoBpm: { type: 'number', description: 'Tempo in BPM; default 120.' },
-      timeSignature: { type: 'array', description: '[numerator, denominatorExponent]; default [4, 2] (4/4).' },
+      required: ['path', 'tracks'],
     },
     output: { schema: summarySchema, render(_args, value) { return out(value) } },
-    async execute(args) {
+    async execute(args: CreateArgs, exec?: ToolExec): Promise<ToolResult> {
+      const root = resolveToolRoot(exec, configuredRoot)
       const target = resolveInRoot(root, args.path)
       if (extname(target).toLowerCase() !== '.mid') {
         throw new Error('path must end in .mid')
@@ -179,12 +362,12 @@ async function apply(ctx, config = {}) {
           division: args.division,
           tempoBpm: args.tempoBpm,
           timeSignature: args.timeSignature,
-        },
+        } as BuildMidiMeta,
         args.tracks,
       )
       writeBytes(target, buffer)
       const parsed = parseMidi(buffer)
-      const summary = summarize(parsed)
+      const summary: MidiSummary = summarize(parsed)
       return {
         status: 'created',
         path: target,
@@ -196,32 +379,37 @@ async function apply(ctx, config = {}) {
 
   // ── midi_inspect ───────────────────────────────────────────────────────────
 
-  const midiInspectTool = {
+  const midiInspectTool: ToolDef<InspectArgs> = {
     name: 'midi_inspect',
     description:
       'Parse and summarize a .mid file: format, division, tracks (name, channel, ' +
       'program, note count, pitch range), duration in beats & seconds, and a ' +
       'sample of notes per track (tick, beat, pitch, note name, duration, velocity).',
     parameters: {
-      path: { type: 'string', required: true, description: 'Path to the .mid file.' },
-      maxNotesPerTrack: { type: 'integer', description: 'Cap on sample notes per track; default 40.' },
-      full: { type: 'boolean', description: 'Include the complete note list instead of a sample.' },
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the .mid file.' },
+        maxNotesPerTrack: { type: 'integer', description: 'Cap on sample notes per track; default 40.' },
+        full: { type: 'boolean', description: 'Include the complete note list instead of a sample.' },
+      },
+      required: ['path'],
     },
     output: { schema: summarySchema, render(_args, value) { return out(value) } },
-    async execute(args) {
+    async execute(args: InspectArgs, exec?: ToolExec): Promise<ToolResult> {
+      const root = resolveToolRoot(exec, configuredRoot)
       const target = resolveInRoot(root, args.path)
       const buffer = readBytes(target)
       const parsed = parseMidi(buffer)
-      const summary = summarize(parsed, {
+      const summary: MidiSummary = summarize(parsed, {
         maxNotesPerTrack: args.full ? Number.MAX_SAFE_INTEGER : (args.maxNotesPerTrack || 40),
       })
-      return { status: 'ok', path: target, data: summary }
+      return { status: 'ok', path: target, data: summary as unknown as Record<string, any> }
     },
   }
 
   // ── midi_edit ──────────────────────────────────────────────────────────────
 
-  const midiEditTool = {
+  const midiEditTool: ToolDef<EditArgs> = {
     name: 'midi_edit',
     description:
       'Edit an existing .mid file with a list of operations. Operations run in ' +
@@ -236,70 +424,76 @@ async function apply(ctx, config = {}) {
       'human version). A `where` filter narrows an op: ' +
       '{ track?, channel?, pitch?, pitchMin?, pitchMax?, tickMin?, tickMax? }.',
     parameters: {
-      path: { type: 'string', required: true, description: 'Source .mid path.' },
-      outPath: { type: 'string', description: 'Output path; defaults to a new ".edit.mid" sibling.' },
-      edits: {
-        type: 'array',
-        required: true,
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            op: { type: 'string', required: true, description: 'One of add_notes, remove_notes, transpose, set_velocity, set_duration, move, quantize, set_channel, set_program, merge_file.' },
-            track: { type: 'integer', description: 'Track index (0-based) for ops that target one track; for merge_file, the source track to pull (default all).' },
-            where: { type: 'object', additionalProperties: true, description: 'Optional filter { track, channel, pitch, pitchMin, pitchMax, tickMin, tickMax }.' },
-            notes: {
-              type: 'array',
-              description: 'For add_notes: [{ beat|tick, pitch, beats|duration, velocity?, channel? }].',
-              items: {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  beat: { type: 'number', description: 'Start position in beats.' },
-                  tick: { type: 'integer', description: 'Exact tick start (alternative to beat).' },
-                  pitch: { type: 'integer', required: true },
-                  beats: { type: 'number', description: 'Duration in beats (alternative to duration).' },
-                  duration: { type: 'integer', description: 'Exact tick duration.' },
-                  velocity: { type: 'integer', description: 'Attack velocity; 0 would encode a note-off and drop the note.' },
-                  channel: { type: 'integer' },
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Source .mid path.' },
+        outPath: { type: 'string', description: 'Output path; defaults to a new ".edit.mid" sibling.' },
+        edits: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['op'],
+            properties: {
+              op: { type: 'string', description: 'One of add_notes, remove_notes, transpose, set_velocity, set_duration, move, quantize, set_channel, set_program, merge_file.' },
+              track: { type: 'integer', description: 'Track index (0-based) for ops that target one track; for merge_file, the source track to pull (default all).' },
+              where: { type: 'object', additionalProperties: true, description: 'Optional filter { track, channel, pitch, pitchMin, pitchMax, tickMin, tickMax }.' },
+              notes: {
+                type: 'array',
+                description: 'For add_notes: [{ beat|tick, pitch, beats|duration, velocity?, channel? }].',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['pitch'],
+                  properties: {
+                    beat: { type: 'number', description: 'Start position in beats.' },
+                    tick: { type: 'integer', description: 'Exact tick start (alternative to beat).' },
+                    pitch: { type: 'integer' },
+                    beats: { type: 'number', description: 'Duration in beats (alternative to duration).' },
+                    duration: { type: 'integer', description: 'Exact tick duration.' },
+                    velocity: { type: 'integer', description: 'Attack velocity; 0 would encode a note-off and drop the note.' },
+                    channel: { type: 'integer' },
+                  },
                 },
               },
+              file: { type: 'string', description: 'For merge_file: path (relative to the plugin root) of the .mid to import tracks from.' },
+              offsetBeats: { type: 'number', description: 'For merge_file: start imported notes N beats later (default 0).' },
+              offsetTicks: { type: 'integer', description: 'For merge_file: alternative to offsetBeats, exact tick offset.' },
+              appendAtEnd: { type: 'boolean', description: 'For merge_file: place imported notes after the current content end.' },
+              channelOffset: { type: 'integer', description: 'For merge_file: shift imported channels (avoid clashes, clamped 0-15).' },
+              name: { type: 'string', description: 'For merge_file: override the imported track name.' },
+              semitones: { type: 'integer', description: 'For transpose.' },
+              value: { type: 'integer', description: 'For set_velocity: exact velocity (0 would encode a note-off and drop the note).' },
+              offset: { type: 'integer', description: 'For set_velocity: +/- velocity delta.' },
+              scale: { type: 'number', description: 'For set_velocity / set_duration: multiplicative factor.' },
+              beats: { type: 'number', description: 'For set_duration / add_notes: duration in beats.' },
+              duration: { type: 'integer', description: 'For add_notes: duration in ticks.' },
+              ticks: { type: 'integer', description: 'For set_duration: exact tick duration.' },
+              deltaTicks: { type: 'integer', description: 'For move: tick offset (negative moves earlier).' },
+              grid: { type: 'number', description: 'For quantize: grid size in beats (default 1).' },
+              channel: { type: 'integer', description: 'For set_channel.' },
+              program: { type: 'integer', description: 'For set_program / merge_file (GM program).' },
             },
-            file: { type: 'string', description: 'For merge_file: path (relative to the plugin root) of the .mid to import tracks from.' },
-            offsetBeats: { type: 'number', description: 'For merge_file: start imported notes N beats later (default 0).' },
-            offsetTicks: { type: 'integer', description: 'For merge_file: alternative to offsetBeats, exact tick offset.' },
-            appendAtEnd: { type: 'boolean', description: 'For merge_file: place imported notes after the current content end.' },
-            channelOffset: { type: 'integer', description: 'For merge_file: shift imported channels (avoid clashes, clamped 0-15).' },
-            name: { type: 'string', description: 'For merge_file: override the imported track name.' },
-            semitones: { type: 'integer', description: 'For transpose.' },
-            value: { type: 'integer', description: 'For set_velocity: exact velocity (0 would encode a note-off and drop the note).' },
-            offset: { type: 'integer', description: 'For set_velocity: +/- velocity delta.' },
-            scale: { type: 'number', description: 'For set_velocity / set_duration: multiplicative factor.' },
-            beats: { type: 'number', description: 'For set_duration / add_notes: duration in beats.' },
-            duration: { type: 'integer', description: 'For add_notes: duration in ticks.' },
-            ticks: { type: 'integer', description: 'For set_duration: exact tick duration.' },
-            deltaTicks: { type: 'integer', description: 'For move: tick offset (negative moves earlier).' },
-            grid: { type: 'number', description: 'For quantize: grid size in beats (default 1).' },
-            channel: { type: 'integer', description: 'For set_channel.' },
-            program: { type: 'integer', description: 'For set_program / merge_file (GM program).' },
           },
         },
       },
+      required: ['path', 'edits'],
     },
     output: { schema: summarySchema, render(_args, value) { return out(value) } },
-    async execute(args) {
+    async execute(args: EditArgs, exec?: ToolExec): Promise<ToolResult> {
+      const root = resolveToolRoot(exec, configuredRoot)
       const source = resolveInRoot(root, args.path)
       const buffer = readBytes(source)
       const parsed = parseMidi(buffer)
 
       // Resolve merge_file sources: read + parse each referenced file once,
       // keyed by its resolved path, and pass the map as applyEdits meta.files.
-      const files = {}
+      const files: Record<string, ParsedMidi> = {}
       const edits = args.edits.map((edit) => {
         if (edit.op !== 'merge_file') return edit
-        const resolved = resolveInRoot(root, edit.file)
+        const resolved = resolveInRoot(root, (edit as Extract<EditOp, { op: 'merge_file' }>).file)
         if (!files[resolved]) files[resolved] = parseMidi(readBytes(resolved))
-        return { ...edit, file: resolved }
+        return { ...edit, file: resolved } as EditOp
       })
 
       const edited = applyEdits(parsed, edits, { files })
@@ -307,7 +501,7 @@ async function apply(ctx, config = {}) {
         ? resolveInRoot(root, args.outPath)
         : source.replace(/\.mid$/i, '') + '.edit.mid'
       writeBytes(target, edited)
-      const summary = summarize(parseMidi(edited))
+      const summary: MidiSummary = summarize(parseMidi(edited))
       return {
         status: 'edited',
         path: target,
@@ -319,7 +513,7 @@ async function apply(ctx, config = {}) {
 
   // ── midi_play ──────────────────────────────────────────────────────────────
 
-  const midiPlayTool = {
+  const midiPlayTool: ToolDef<PlayArgs> = {
     name: 'midi_play',
     description:
       'Play a .mid (or .wav) through the host audio backend in real time. ' +
@@ -329,17 +523,22 @@ async function apply(ctx, config = {}) {
       'otherwise (or when `exportWav` is set) a WAV is rendered to disk so the ' +
       'human can listen later. Returns what happened + the probe facts.',
     parameters: {
-      path: { type: 'string', required: true, description: 'Path to .mid or .wav.' },
-      exportWav: { type: 'string', description: 'Also render/export a WAV here. Always written when no audio device exists.' },
-      stopAfter: { type: 'number', description: 'Stop playback after N seconds.' },
-      gain: { type: 'number', description: 'Master gain for synthesis (default 0.9).' },
-      sampleRate: { type: 'integer', description: 'Synth sample rate (default 44100).' },
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to .mid or .wav.' },
+        exportWav: { type: 'string', description: 'Also render/export a WAV here. Always written when no audio device exists.' },
+        stopAfter: { type: 'number', description: 'Stop playback after N seconds.' },
+        gain: { type: 'number', description: 'Master gain for synthesis (default 0.9).' },
+        sampleRate: { type: 'integer', description: 'Synth sample rate (default 44100).' },
+      },
+      required: ['path'],
     },
     output: { schema: summarySchema, render(_args, value) { return out(value) } },
-    async execute(args) {
+    async execute(args: PlayArgs, exec?: ToolExec): Promise<ToolResult> {
+      const root = resolveToolRoot(exec, configuredRoot)
       const target = resolveInRoot(root, args.path)
       const extension = extname(target).toLowerCase()
-      const probe = detectPlayback()
+      const probe: ProbeResult = detectPlayback()
 
       // WAV file: play the file directly (copy to export path first if asked).
       if (extension === '.wav') {
@@ -357,7 +556,7 @@ async function apply(ctx, config = {}) {
             data: { probe, played: false },
           }
         }
-        const handle = playFile(target)
+        const handle = playFile(target) as unknown as PlaybackHandle & { backend: string }
         const result = await handle.done
         return {
           status: result.status,
@@ -371,7 +570,7 @@ async function apply(ctx, config = {}) {
       const buffer = readBytes(target)
       const parsed = parseMidi(buffer)
       const sampleRate = args.sampleRate || configSampleRate
-      const audio = renderMidi(parsed, { sampleRate, gain: args.gain })
+      const audio: RenderResult = renderMidi(parsed, { sampleRate, gain: args.gain })
       const wavBuffer = encodeWav(audio.pcm, sampleRate)
 
       const exportPath = args.exportWav
@@ -407,8 +606,8 @@ async function apply(ctx, config = {}) {
         }
       }
 
-      const handle = streamPlayback(audio.pcm, sampleRate, probe.backend)
-      let stopTimer = null
+      const handle: PlaybackHandle = streamPlayback(audio.pcm, sampleRate, probe.backend as string)
+      let stopTimer: ReturnType<typeof setTimeout> | null = null
       if (args.stopAfter && args.stopAfter > 0) {
         stopTimer = setTimeout(() => handle.stop(), args.stopAfter * 1000)
       }
@@ -433,27 +632,32 @@ async function apply(ctx, config = {}) {
 
   // ── midi_render ────────────────────────────────────────────────────────────
 
-  const midiRenderTool = {
+  const midiRenderTool: ToolDef<RenderArgs> = {
     name: 'midi_render',
     description:
       'Render a .mid file to a 16-bit stereo WAV using the built-in soft synth ' +
       '— for listen-back, stems, or sharing. Deterministic and offline: no audio ' +
       'device required. Gains are per-instrument-family; quality is sketch-grade.',
     parameters: {
-      path: { type: 'string', required: true, description: 'Input .mid path.' },
-      outPath: { type: 'string', required: true, description: 'Output .wav path.' },
-      sampleRate: { type: 'integer', description: 'Sample rate; default 44100.' },
-      gain: { type: 'number', description: 'Master gain (default 0.9).' },
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Input .mid path.' },
+        outPath: { type: 'string', description: 'Output .wav path.' },
+        sampleRate: { type: 'integer', description: 'Sample rate; default 44100.' },
+        gain: { type: 'number', description: 'Master gain (default 0.9).' },
+      },
+      required: ['path', 'outPath'],
     },
     output: { schema: summarySchema, render(_args, value) { return out(value) } },
-    async execute(args) {
+    async execute(args: RenderArgs, exec?: ToolExec): Promise<ToolResult> {
+      const root = resolveToolRoot(exec, configuredRoot)
       const target = resolveInRoot(root, args.path)
       const outTarget = resolveInRoot(root, args.outPath)
       if (extname(outTarget).toLowerCase() !== '.wav') throw new Error('outPath must end in .wav')
       const buffer = readBytes(target)
       const parsed = parseMidi(buffer)
       const sampleRate = args.sampleRate || DEFAULT_SAMPLE_RATE
-      const audio = renderMidi(parsed, { sampleRate, gain: args.gain })
+      const audio: RenderResult = renderMidi(parsed, { sampleRate, gain: args.gain })
       const wav = encodeWav(audio.pcm, sampleRate)
       writeBytes(outTarget, wav)
       const noteCount = notesFromParsed(parsed).length
@@ -473,7 +677,7 @@ async function apply(ctx, config = {}) {
 
   // ── midi_compare ───────────────────────────────────────────────────────────
 
-  const midiCompareTool = {
+  const midiCompareTool: ToolDef<CompareArgs> = {
     name: 'midi_compare',
     description:
       'Structural diff between two Standard MIDI Files — the "what did the human ' +
@@ -487,31 +691,36 @@ async function apply(ctx, config = {}) {
       'retune (re-pitched in place). When the two files use different divisions, ' +
       'positions are compared in a normalized 480-tick space.',
     parameters: {
-      pathA: { type: 'string', required: true, description: 'Earlier .mid path (e.g. the AI draft).' },
-      pathB: { type: 'string', required: true, description: 'Later .mid path (e.g. the humanised version).' },
-      maxChanges: { type: 'integer', description: 'Cap on notes shown per change category; default 30.' },
+      type: 'object',
+      properties: {
+        pathA: { type: 'string', description: 'Earlier .mid path (e.g. the AI draft).' },
+        pathB: { type: 'string', description: 'Later .mid path (e.g. the humanised version).' },
+        maxChanges: { type: 'integer', description: 'Cap on notes shown per change category; default 30.' },
+      },
+      required: ['pathA', 'pathB'],
     },
     output: { schema: summarySchema, render(_args, value) { return out(value) } },
-    async execute(args) {
+    async execute(args: CompareArgs, exec?: ToolExec): Promise<ToolResult> {
+      const root = resolveToolRoot(exec, configuredRoot)
       const targetA = resolveInRoot(root, args.pathA)
       const targetB = resolveInRoot(root, args.pathB)
       const parsedA = parseMidi(readBytes(targetA))
       const parsedB = parseMidi(readBytes(targetB))
-      const diff = compareMidi(parsedA, parsedB, { maxChanges: args.maxChanges })
+      const diff: CompareResult = compareMidi(parsedA, parsedB, { maxChanges: args.maxChanges })
       const s = diff.summary
       return {
         status: 'compared',
         path: args.pathB,
         message: `A→B: ${s.removed} removed, ${s.modified} modified, ${s.added} added` +
           (s.suggestedMoves > 0 ? `, ${s.suggestedMoves} suggested move(s)` : ''),
-        data: diff,
+        data: diff as unknown as Record<string, any>,
       }
     },
   }
 
   // register all tools into the calling scope
   for (const tool of [midiCreateTool, midiInspectTool, midiEditTool, midiPlayTool, midiRenderTool, midiCompareTool]) {
-    tools.register(tool)
+    tools!.register(tool)
   }
 
   // ── prompt section: workflow guidance ──────────────────────────────────────
@@ -535,14 +744,11 @@ async function apply(ctx, config = {}) {
         '`appendAtEnd`/`offsetBeats` to place them, `channelOffset` to avoid ' +
         'channel clashes); then (6) `midi_play` to audition when a device ' +
         'exists, or `midi_render` to export a WAV for the human. Files default ' +
-        `to the plugin root \`${root}\`; always write under that root.`,
+        `to the calling session's workspace; always write under that root.` +
+        (configuredRoot !== process.cwd() ? ` (explicit root: \`${configuredRoot}\`)` : ''),
     })
   }
 
   // fs service is injected for scope consistency; tools may use it in future.
   void ctx.get('fs')
 }
-
-// ── export (loader `unwrapExports` accepts the named-shape) ─────────────────
-
-export { name, inject, apply }

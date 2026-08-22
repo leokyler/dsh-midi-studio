@@ -1,0 +1,28 @@
+# The dsh-midi-studio bundle patch: the configuration layer applied whenever
+# a profile lists this bundle in `dsh.profile.bundles` (added by
+# `dsh plugin --profile <name> add dsh-midi-studio`).
+#
+# The plugin PUBLISHES NO SERVICE: it only registers the six model tools
+# (midi_create / midi_inspect / midi_edit / midi_compare / midi_play /
+# midi_render) and one prompt section into the calling scope's layers, so it
+# needs no isolate realm and no other composition glue.
+#
+# The row's `name` references the installed package (its `main` = lib/index.js);
+# Node resolution from the profile directory finds the code. Users can
+# override this row by `id` later in their own profile's cordis.patch.yml —
+# a patch replaces the whole `config`, so restate every key you keep.
+- insert:
+    - id: midi-studio
+      name: dsh-midi-studio
+      config:
+        # Explicit fallback root for files the tools write. When this is left
+        # unset (or when the executing session exposes a workspace), each tool
+        # call instead resolves paths against the calling session's workspace
+        # (`agent.session.header.cwd`) — the DSH convention shared by the fs,
+        # lsp, and bash tools — so different sessions never collide in the
+        # process launch directory.
+        root: !!js process.cwd()
+        # auto | true | false — force real-time playback on/off.
+        playable: auto
+        # Synth render sample rate (default 44100).
+        sampleRate: 44100
